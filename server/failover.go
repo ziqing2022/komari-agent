@@ -30,6 +30,48 @@ var Failover = &FailoverManager{
 	backoffDuration:   30 * time.Second,
 }
 
+// normalizeEndpoint 规范化面板端点地址：
+// - 自动将 ws:// / wss:// 转换为 http:// / https://
+// - 对缺少协议头的裸域名默认补全 https://（localhost、IP 或显式非 443 端口默认 http://）
+func normalizeEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		trimmed = "https://" + trimmed[len("https://"):]
+	case strings.HasPrefix(lower, "http://"):
+		trimmed = "http://" + trimmed[len("http://"):]
+	case strings.HasPrefix(lower, "wss://"):
+		trimmed = "https://" + trimmed[len("wss://"):]
+	case strings.HasPrefix(lower, "ws://"):
+		trimmed = "http://" + trimmed[len("ws://"):]
+	default:
+		authority := trimmed
+		if idx := strings.IndexAny(authority, "/?#"); idx >= 0 {
+			authority = authority[:idx]
+		}
+		scheme := "https://"
+		if host, port, err := net.SplitHostPort(authority); err == nil {
+			if port != "443" {
+				scheme = "http://"
+			}
+			_ = host
+		} else {
+			cleanHost := strings.Trim(authority, "[]")
+			if strings.EqualFold(cleanHost, "localhost") || net.ParseIP(cleanHost) != nil {
+				scheme = "http://"
+			}
+		}
+		trimmed = scheme + trimmed
+	}
+
+	return strings.TrimRight(trimmed, "/")
+}
+
 // InitEndpoints 初始化主备端点池
 func (fm *FailoverManager) InitEndpoints(primary string, backups []string) {
 	fm.mu.Lock()
@@ -37,20 +79,23 @@ func (fm *FailoverManager) InitEndpoints(primary string, backups []string) {
 
 	endpointMap := make(map[string]bool)
 	var list []string
+	needsPersist := false
 
 	add := func(raw string) {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		rawTrimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if rawTrimmed == "" {
 			return
 		}
-		if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") &&
-			!strings.HasPrefix(trimmed, "ws://") && !strings.HasPrefix(trimmed, "wss://") {
-			trimmed = "http://" + trimmed
+		normalized := normalizeEndpoint(rawTrimmed)
+		if normalized == "" {
+			return
 		}
-		trimmed = strings.TrimRight(trimmed, "/")
-		if !endpointMap[trimmed] {
-			endpointMap[trimmed] = true
-			list = append(list, trimmed)
+		if normalized != rawTrimmed {
+			needsPersist = true
+		}
+		if !endpointMap[normalized] {
+			endpointMap[normalized] = true
+			list = append(list, normalized)
 		}
 	}
 
@@ -71,6 +116,16 @@ func (fm *FailoverManager) InitEndpoints(primary string, backups []string) {
 	fm.currentIndex = 0
 	fm.consecutiveFailures = 0
 	fm.authFailureCount = 0
+
+	flags.Endpoint = list[0]
+	flags.Endpoints = append([]string(nil), list...)
+
+	if needsPersist && flags.ConfigFile != "" {
+		cfgSnapshot := *flags
+		cfgSnapshot.Endpoints = append([]string(nil), flags.Endpoints...)
+		log.Printf("[Failover] Normalized scheme-less/legacy endpoint(s); persisting repaired config to %s", flags.ConfigFile)
+		go fm.saveConfigToFile(cfgSnapshot)
+	}
 
 	log.Printf("[Failover] Initialized endpoint pool (%d total): active=%s, list=%v", len(list), list[0], list)
 }
@@ -154,11 +209,11 @@ func (fm *FailoverManager) OnFailure(err error) (isAuthError bool, sleepDuration
 		return true, sleep
 	}
 
-	// 2. 检查底层网络故障码与网关 52x 错误
+	// 2. 检查底层网络故障码与网关 502-504 / 52x 错误
 	isDeadRoute := false
 	if isNetworkDead(err) {
 		isDeadRoute = true
-	} else if httpErr, ok := err.(*httpStatusError); ok && httpErr.StatusCode >= 520 && httpErr.StatusCode <= 530 {
+	} else if httpErr, ok := err.(*httpStatusError); ok && ((httpErr.StatusCode >= 502 && httpErr.StatusCode <= 504) || (httpErr.StatusCode >= 520 && httpErr.StatusCode <= 530)) {
 		isDeadRoute = true
 	}
 
@@ -192,17 +247,19 @@ func (fm *FailoverManager) SyncEndpoints(newList []string) {
 	endpointMap := make(map[string]bool)
 	var validList []string
 	for _, ep := range newList {
-		trimmed := strings.TrimRight(strings.TrimSpace(ep), "/")
-		if trimmed != "" && !endpointMap[trimmed] {
-			endpointMap[trimmed] = true
-			validList = append(validList, trimmed)
+		for _, sub := range strings.Split(ep, ",") {
+			normalized := normalizeEndpoint(sub)
+			if normalized != "" && !endpointMap[normalized] {
+				endpointMap[normalized] = true
+				validList = append(validList, normalized)
+			}
 		}
 	}
 	if len(validList) > 0 {
 		fm.endpoints = validList
 		fm.currentIndex = 0
 		flags.Endpoint = validList[0]
-		flags.Endpoints = validList
+		flags.Endpoints = append([]string(nil), validList...)
 		cfgSnapshot := *flags
 		cfgSnapshot.Endpoints = append([]string(nil), flags.Endpoints...)
 		go fm.saveConfigToFile(cfgSnapshot)
@@ -229,7 +286,11 @@ func isNetworkDead(err error) bool {
 		strings.Contains(errStr, "no route to host") ||
 		strings.Contains(errStr, "tls handshake timeout") ||
 		strings.Contains(errStr, "broken pipe") ||
-		strings.Contains(errStr, "i/o timeout") {
+		strings.Contains(errStr, "i/o timeout") ||
+		strings.Contains(errStr, "no such host") ||
+		strings.Contains(errStr, "unexpected eof") ||
+		strings.Contains(errStr, "unsupported protocol scheme") ||
+		strings.Contains(errStr, "malformed ws or wss url") {
 		return true
 	}
 	return false
